@@ -1,0 +1,37 @@
+name: Build Siri patch
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Check out source and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure
+        run: cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build Siri patch only
+        run: cmake --build build-cmake --config Release --target DisableSiriINPreferences --parallel 3
+
+      - name: Inspect compiled library
+        run: |
+          test -s build/DisableSiriINPreferences.dylib
+          file build/DisableSiriINPreferences.dylib
+          xcrun lipo -info build/DisableSiriINPreferences.dylib
+
+      - name: Upload compiled patch
+        uses: actions/upload-artifact@v4
+        with:
+          name: DisableSiriINPreferences
+          path: build/DisableSiriINPreferences.dylib
+          if-no-files-found: error
+          retention-days: 14
