@@ -1,4 +1,4 @@
-name: Build Siri patch
+name: Build WeChat Siri patch
 
 on:
   workflow_dispatch:
@@ -9,29 +9,130 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
-      - name: Check out source and submodules
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - name: Configure
-        run: cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release
-
-      - name: Build Siri patch only
-        run: cmake --build build-cmake --config Release --target DisableSiriINPreferences --parallel 3
-
-      - name: Inspect compiled library
+      - name: Write standalone patch source
+        shell: bash
         run: |
-          test -s build/DisableSiriINPreferences.dylib
-          file build/DisableSiriINPreferences.dylib
-          xcrun lipo -info build/DisableSiriINPreferences.dylib
+          cat > WeChatDisableSiri.m <<'PATCH_SOURCE'
+          // Disables Siri authorization and vocabulary registration in the injected app.
+          // Does not grant the app any Siri entitlement.
+          // Experimental: compile and verify with the affected iOS/WeChat/LiveContainer versions.
+          #import <Foundation/Foundation.h>
+          #import <dispatch/dispatch.h>
+          #import <objc/runtime.h>
+          #import <dlfcn.h>
+          
+          // Return a separate no-op object instead of calling INVocabulary's singleton
+          // accessor, which can itself enforce the Siri entitlement.
+          @interface LCWeChatNoSiriVocabulary : NSObject
+          - (void)setVocabularyStrings:(NSOrderedSet<NSString *> *)strings
+                               ofType:(NSInteger)type;
+          - (void)setVocabulary:(NSOrderedSet<NSString *> *)strings
+                        ofType:(NSInteger)type;
+          - (void)removeAllVocabularyStrings;
+          @end
+          
+          @implementation LCWeChatNoSiriVocabulary
+          - (void)setVocabularyStrings:(NSOrderedSet<NSString *> *)strings
+                               ofType:(NSInteger)type {
+            (void)strings;
+            (void)type;
+          }
+          - (void)setVocabulary:(NSOrderedSet<NSString *> *)strings
+                        ofType:(NSInteger)type {
+            (void)strings;
+            (void)type;
+          }
+          - (void)removeAllVocabularyStrings {}
+          @end
+          
+          static BOOL LCReplaceSiriClassMethod(Class cls, SEL selector, id block) {
+            if (!cls) {
+              NSLog(@"[WeChatDisableSiri] Class missing for %@", NSStringFromSelector(selector));
+              return NO;
+            }
+            Method method = class_getClassMethod(cls, selector);
+            if (!method) {
+              NSLog(@"[WeChatDisableSiri] Method missing: %@.%@",
+                    NSStringFromClass(cls), NSStringFromSelector(selector));
+              return NO;
+            }
+            class_replaceMethod(object_getClass(cls), selector,
+                                imp_implementationWithBlock(block),
+                                method_getTypeEncoding(method));
+            NSLog(@"[WeChatDisableSiri] Hooked %@.%@",
+                  NSStringFromClass(cls), NSStringFromSelector(selector));
+            return YES;
+          }
+          
+          __attribute__((constructor))
+          static void LCInstallWeChatSiriHooks(void) {
+            @autoreleasepool {
+              // Load the framework before looking up and replacing its class methods.
+              // Keep it loaded for the lifetime of the process.
+              void *handle = dlopen("/System/Library/Frameworks/Intents.framework/Intents",
+                                    RTLD_NOW | RTLD_LOCAL);
+              if (!handle) {
+                NSLog(@"[WeChatDisableSiri] Could not load Intents: %s", dlerror());
+                return;
+              }
+          
+              Class preferences = objc_getClass("INPreferences");
+              LCReplaceSiriClassMethod(preferences, sel_registerName("siriAuthorizationStatus"),
+                ^NSInteger(id receiver) {
+                  (void)receiver;
+                  return 2; // INSiriAuthorizationStatusDenied
+                });
+          
+              LCReplaceSiriClassMethod(preferences, sel_registerName("requestSiriAuthorization:"),
+                ^(id receiver, void (^handler)(NSInteger)) {
+                  (void)receiver;
+                  if (handler) {
+                    dispatch_async(dispatch_get_main_queue(), ^{ handler(2); });
+                  }
+                });
+          
+              Class vocabulary = objc_getClass("INVocabulary");
+              LCReplaceSiriClassMethod(vocabulary, sel_registerName("sharedVocabulary"),
+                ^id(id receiver) {
+                  (void)receiver;
+                  static LCWeChatNoSiriVocabulary *disabledVocabulary;
+                  static dispatch_once_t onceToken;
+                  dispatch_once(&onceToken, ^{
+                    disabledVocabulary = [LCWeChatNoSiriVocabulary new];
+                  });
+                  return disabledVocabulary;
+                });
+            }
+          }
+          PATCH_SOURCE
 
-      - name: Upload compiled patch
+      - name: Compile arm64 iOS patch
+        shell: bash
+        run: |
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -miphoneos-version-min=16.0 \
+            -fobjc-arc -fblocks -Wall -Wextra \
+            -dynamiclib -framework Foundation \
+            -Wl,-install_name,@rpath/WeChatDisableSiri.dylib \
+            WeChatDisableSiri.m -o WeChatDisableSiri.dylib
+          codesign --force --sign - WeChatDisableSiri.dylib
+
+      - name: Verify library
+        shell: bash
+        run: |
+          test -s WeChatDisableSiri.dylib
+          test "$(xcrun lipo -archs WeChatDisableSiri.dylib)" = "arm64"
+          codesign --verify --verbose WeChatDisableSiri.dylib
+          file WeChatDisableSiri.dylib
+
+      - name: Upload patch
         uses: actions/upload-artifact@v4
         with:
-          name: DisableSiriINPreferences
-          path: build/DisableSiriINPreferences.dylib
+          name: WeChatDisableSiri
+          path: WeChatDisableSiri.dylib
           if-no-files-found: error
           retention-days: 14
